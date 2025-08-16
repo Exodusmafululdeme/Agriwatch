@@ -16,6 +16,11 @@
 (define-constant ERR_UNAUTHORIZED_WEATHER_ORACLE (err u109))
 (define-constant ERR_PREDICTION_NOT_FOUND (err u110))
 (define-constant ERR_INVALID_RISK_LEVEL (err u111))
+(define-constant ERR_BATCH_NOT_FOUND (err u112))
+(define-constant ERR_INVALID_BATCH_STATUS (err u113))
+(define-constant ERR_UNAUTHORIZED_HANDLER (err u114))
+(define-constant ERR_INVALID_QUANTITY (err u115))
+(define-constant ERR_BATCH_ALREADY_COMPLETED (err u116))
 
 (define-constant MIN_STAKE u1000000)
 (define-constant REPORT_VALIDITY_PERIOD u144)
@@ -25,6 +30,8 @@
 (define-constant MAX_WEATHER_STATIONS u1000)
 (define-constant RISK_THRESHOLD_HIGH u75)
 (define-constant RISK_THRESHOLD_MEDIUM u50)
+(define-constant MAX_BATCH_HANDLERS u10)
+(define-constant BATCH_EXPIRY_BLOCKS u2016)
 
 (define-data-var next-report-id uint u1)
 (define-data-var total-reports uint u0)
@@ -33,6 +40,8 @@
 (define-data-var next-prediction-id uint u1)
 (define-data-var total-weather-stations uint u0)
 (define-data-var total-predictions uint u0)
+(define-data-var next-batch-id uint u1)
+(define-data-var total-batches uint u0)
 
 (define-map reports
   uint
@@ -134,6 +143,81 @@
 (define-map station-weather-correlations
   { station-id: uint, pest-type: (string-ascii 50) }
   { correlation-strength: uint, sample-size: uint, last-updated: uint }
+)
+
+(define-map crop-batches
+  uint
+  {
+    batch-id: uint,
+    farmer: principal,
+    crop-type: (string-ascii 50),
+    variety: (string-ascii 50),
+    origin-latitude: int,
+    origin-longitude: int,
+    planting-date: uint,
+    harvest-date: uint,
+    initial-quantity: uint,
+    current-quantity: uint,
+    quality-grade: uint,
+    certifications: (string-ascii 200),
+    current-status: uint,
+    current-handler: principal,
+    creation-timestamp: uint,
+    expiry-timestamp: uint,
+    is-active: bool
+  }
+)
+
+(define-map supply-chain-events
+  { batch-id: uint, event-id: uint }
+  {
+    event-type: uint,
+    handler: principal,
+    location-latitude: int,
+    location-longitude: int,
+    timestamp: uint,
+    quantity-transferred: uint,
+    quality-notes: (string-ascii 300),
+    verification-required: bool,
+    verified: bool,
+    verifier: (optional principal)
+  }
+)
+
+(define-map batch-handlers
+  { batch-id: uint, handler: principal }
+  { authorized: bool, role: uint, added-at: uint }
+)
+
+(define-map handler-profiles
+  principal
+  {
+    business-name: (string-ascii 100),
+    handler-type: uint,
+    certification-level: uint,
+    reputation-score: uint,
+    total-batches-handled: uint,
+    successful-transfers: uint,
+    registration-timestamp: uint,
+    is-verified: bool
+  }
+)
+
+(define-map batch-quality-records
+  { batch-id: uint, inspector: principal }
+  {
+    inspection-date: uint,
+    quality-score: uint,
+    test-results: (string-ascii 200),
+    contamination-risk: uint,
+    shelf-life-estimate: uint,
+    inspection-notes: (string-ascii 300)
+  }
+)
+
+(define-map consumer-verifications
+  { batch-id: uint, consumer: principal }
+  { verified-at: uint, purchase-location: (string-ascii 100), rating: uint }
 )
 
 (define-public (submit-report 
@@ -498,6 +582,300 @@
   )
 )
 
+(define-public (register-handler
+  (business-name (string-ascii 100))
+  (handler-type uint)
+  (certification-level uint))
+  (let
+    (
+      (current-block stacks-block-height)
+    )
+    (asserts! (and (>= handler-type u1) (<= handler-type u5)) ERR_INVALID_BATCH_STATUS)
+    (asserts! (and (>= certification-level u1) (<= certification-level u5)) ERR_INVALID_BATCH_STATUS)
+    
+    (map-set handler-profiles tx-sender
+      {
+        business-name: business-name,
+        handler-type: handler-type,
+        certification-level: certification-level,
+        reputation-score: u100,
+        total-batches-handled: u0,
+        successful-transfers: u0,
+        registration-timestamp: current-block,
+        is-verified: false
+      }
+    )
+    
+    (ok true)
+  )
+)
+
+(define-public (create-crop-batch
+  (crop-type (string-ascii 50))
+  (variety (string-ascii 50))
+  (origin-latitude int)
+  (origin-longitude int)
+  (planting-date uint)
+  (harvest-date uint)
+  (initial-quantity uint)
+  (quality-grade uint)
+  (certifications (string-ascii 200)))
+  (let
+    (
+      (batch-id (var-get next-batch-id))
+      (current-block stacks-block-height)
+    )
+    (asserts! (and (>= origin-latitude -90000000) (<= origin-latitude 90000000)) ERR_INVALID_COORDINATES)
+    (asserts! (and (>= origin-longitude -180000000) (<= origin-longitude 180000000)) ERR_INVALID_COORDINATES)
+    (asserts! (> initial-quantity u0) ERR_INVALID_QUANTITY)
+    (asserts! (and (>= quality-grade u1) (<= quality-grade u5)) ERR_INVALID_BATCH_STATUS)
+    (asserts! (< planting-date harvest-date) ERR_INVALID_BATCH_STATUS)
+    (asserts! (<= harvest-date current-block) ERR_INVALID_BATCH_STATUS)
+    
+    (map-set crop-batches batch-id
+      {
+        batch-id: batch-id,
+        farmer: tx-sender,
+        crop-type: crop-type,
+        variety: variety,
+        origin-latitude: origin-latitude,
+        origin-longitude: origin-longitude,
+        planting-date: planting-date,
+        harvest-date: harvest-date,
+        initial-quantity: initial-quantity,
+        current-quantity: initial-quantity,
+        quality-grade: quality-grade,
+        certifications: certifications,
+        current-status: u1,
+        current-handler: tx-sender,
+        creation-timestamp: current-block,
+        expiry-timestamp: (+ current-block BATCH_EXPIRY_BLOCKS),
+        is-active: true
+      }
+    )
+    
+    (var-set next-batch-id (+ batch-id u1))
+    (var-set total-batches (+ (var-get total-batches) u1))
+    
+    (ok batch-id)
+  )
+)
+
+(define-public (authorize-batch-handler
+  (batch-id uint)
+  (handler principal)
+  (role uint))
+  (let
+    (
+      (batch (unwrap! (map-get? crop-batches batch-id) ERR_BATCH_NOT_FOUND))
+      (current-block stacks-block-height)
+      (handler-key { batch-id: batch-id, handler: handler })
+      (existing-handlers (len (filter is-authorized-handler 
+                                     (list { batch-id: batch-id, handler: handler }))))
+    )
+    (asserts! (is-eq (get farmer batch) tx-sender) ERR_NOT_AUTHORIZED)
+    (asserts! (get is-active batch) ERR_BATCH_ALREADY_COMPLETED)
+    (asserts! (and (>= role u1) (<= role u4)) ERR_INVALID_BATCH_STATUS)
+    (asserts! (< existing-handlers MAX_BATCH_HANDLERS) ERR_UNAUTHORIZED_HANDLER)
+    
+    (map-set batch-handlers handler-key
+      { authorized: true, role: role, added-at: current-block })
+    
+    (ok true)
+  )
+)
+
+(define-public (transfer-batch
+  (batch-id uint)
+  (new-handler principal)
+  (transfer-quantity uint)
+  (location-latitude int)
+  (location-longitude int)
+  (quality-notes (string-ascii 300)))
+  (let
+    (
+      (batch (unwrap! (map-get? crop-batches batch-id) ERR_BATCH_NOT_FOUND))
+      (current-block stacks-block-height)
+      (handler-auth (default-to { authorized: false, role: u0, added-at: u0 }
+                                (map-get? batch-handlers { batch-id: batch-id, handler: new-handler })))
+      (event-id current-block)
+    )
+    (asserts! (is-eq (get current-handler batch) tx-sender) ERR_NOT_AUTHORIZED)
+    (asserts! (get is-active batch) ERR_BATCH_ALREADY_COMPLETED)
+    (asserts! (get authorized handler-auth) ERR_UNAUTHORIZED_HANDLER)
+    (asserts! (<= transfer-quantity (get current-quantity batch)) ERR_INVALID_QUANTITY)
+    (asserts! (> transfer-quantity u0) ERR_INVALID_QUANTITY)
+    (asserts! (and (>= location-latitude -90000000) (<= location-latitude 90000000)) ERR_INVALID_COORDINATES)
+    (asserts! (and (>= location-longitude -180000000) (<= location-longitude 180000000)) ERR_INVALID_COORDINATES)
+    
+    (map-set supply-chain-events { batch-id: batch-id, event-id: event-id }
+      {
+        event-type: u2,
+        handler: new-handler,
+        location-latitude: location-latitude,
+        location-longitude: location-longitude,
+        timestamp: current-block,
+        quantity-transferred: transfer-quantity,
+        quality-notes: quality-notes,
+        verification-required: true,
+        verified: false,
+        verifier: none
+      }
+    )
+    
+    (map-set crop-batches batch-id
+      (merge batch {
+        current-handler: new-handler,
+        current-quantity: (- (get current-quantity batch) transfer-quantity),
+        current-status: u2
+      })
+    )
+    
+    (let
+      (
+        (handler-profile (default-to { business-name: "", handler-type: u1, certification-level: u1,
+                                      reputation-score: u0, total-batches-handled: u0,
+                                      successful-transfers: u0, registration-timestamp: u0,
+                                      is-verified: false }
+                                    (map-get? handler-profiles new-handler)))
+      )
+      (map-set handler-profiles new-handler
+        (merge handler-profile {
+          total-batches-handled: (+ (get total-batches-handled handler-profile) u1)
+        })
+      )
+    )
+    
+    (ok true)
+  )
+)
+
+(define-public (record-quality-inspection
+  (batch-id uint)
+  (quality-score uint)
+  (test-results (string-ascii 200))
+  (contamination-risk uint)
+  (shelf-life-estimate uint)
+  (inspection-notes (string-ascii 300)))
+  (let
+    (
+      (batch (unwrap! (map-get? crop-batches batch-id) ERR_BATCH_NOT_FOUND))
+      (current-block stacks-block-height)
+      (inspection-key { batch-id: batch-id, inspector: tx-sender })
+    )
+    (asserts! (get is-active batch) ERR_BATCH_ALREADY_COMPLETED)
+    (asserts! (and (>= quality-score u0) (<= quality-score u100)) ERR_INVALID_BATCH_STATUS)
+    (asserts! (and (>= contamination-risk u0) (<= contamination-risk u100)) ERR_INVALID_BATCH_STATUS)
+    
+    (map-set batch-quality-records inspection-key
+      {
+        inspection-date: current-block,
+        quality-score: quality-score,
+        test-results: test-results,
+        contamination-risk: contamination-risk,
+        shelf-life-estimate: shelf-life-estimate,
+        inspection-notes: inspection-notes
+      }
+    )
+    
+    (if (and (>= quality-score u80) (<= contamination-risk u20))
+      (let ((new-grade (+ (get quality-grade batch) u1)))
+        (map-set crop-batches batch-id
+          (merge batch { quality-grade: (if (> new-grade u5) u5 new-grade) })))
+      (let ((new-grade (- (get quality-grade batch) u1)))
+        (map-set crop-batches batch-id
+          (merge batch { quality-grade: (if (< new-grade u1) u1 new-grade) })))
+    )
+    
+    (ok true)
+  )
+)
+
+(define-public (verify-supply-chain-event
+  (batch-id uint)
+  (event-id uint))
+  (let
+    (
+      (event (unwrap! (map-get? supply-chain-events { batch-id: batch-id, event-id: event-id }) ERR_BATCH_NOT_FOUND))
+      (current-block stacks-block-height)
+    )
+    (asserts! (get verification-required event) ERR_INVALID_BATCH_STATUS)
+    (asserts! (not (get verified event)) ERR_BATCH_ALREADY_COMPLETED)
+    (asserts! (not (is-eq (get handler event) tx-sender)) ERR_NOT_AUTHORIZED)
+    
+    (map-set supply-chain-events { batch-id: batch-id, event-id: event-id }
+      (merge event { verified: true, verifier: (some tx-sender) }))
+    
+    (let
+      (
+        (handler-profile (default-to { business-name: "", handler-type: u1, certification-level: u1,
+                                      reputation-score: u0, total-batches-handled: u0,
+                                      successful-transfers: u0, registration-timestamp: u0,
+                                      is-verified: false }
+                                    (map-get? handler-profiles (get handler event))))
+      )
+      (map-set handler-profiles (get handler event)
+        (merge handler-profile {
+          successful-transfers: (+ (get successful-transfers handler-profile) u1),
+          reputation-score: (if (> (+ (get reputation-score handler-profile) u5) u100) 
+                              u100 
+                              (+ (get reputation-score handler-profile) u5))
+        })
+      )
+    )
+    
+    (ok true)
+  )
+)
+
+(define-public (consumer-verify-batch
+  (batch-id uint)
+  (purchase-location (string-ascii 100))
+  (rating uint))
+  (let
+    (
+      (batch (unwrap! (map-get? crop-batches batch-id) ERR_BATCH_NOT_FOUND))
+      (current-block stacks-block-height)
+      (verification-key { batch-id: batch-id, consumer: tx-sender })
+    )
+    (asserts! (get is-active batch) ERR_BATCH_ALREADY_COMPLETED)
+    (asserts! (and (>= rating u1) (<= rating u5)) ERR_INVALID_BATCH_STATUS)
+    
+    (map-set consumer-verifications verification-key
+      { verified-at: current-block, purchase-location: purchase-location, rating: rating })
+    
+    (ok true)
+  )
+)
+
+(define-public (complete-batch (batch-id uint))
+  (let
+    (
+      (batch (unwrap! (map-get? crop-batches batch-id) ERR_BATCH_NOT_FOUND))
+    )
+    (asserts! (or (is-eq tx-sender (get farmer batch))
+                  (is-eq tx-sender (get current-handler batch))) ERR_NOT_AUTHORIZED)
+    (asserts! (get is-active batch) ERR_BATCH_ALREADY_COMPLETED)
+    
+    (map-set crop-batches batch-id
+      (merge batch { is-active: false, current-status: u5 }))
+    
+    (ok true)
+  )
+)
+
+(define-private (is-authorized-handler (handler-data { batch-id: uint, handler: principal }))
+  (let
+    (
+      (auth (map-get? batch-handlers handler-data))
+    )
+    (match auth
+      handler-info (get authorized handler-info)
+      false
+    )
+  )
+)
+
 (define-private (reward-reporter (reporter principal))
   (begin
     (try! (as-contract (stx-transfer? REWARD_AMOUNT tx-sender reporter)))
@@ -678,3 +1056,114 @@
 (define-read-only (get-weather-stations-near (latitude int) (longitude int) (radius uint))
   (ok "Weather stations within radius - implement with external indexing")
 )
+
+(define-read-only (get-crop-batch (batch-id uint))
+  (map-get? crop-batches batch-id)
+)
+
+(define-read-only (get-supply-chain-event (batch-id uint) (event-id uint))
+  (map-get? supply-chain-events { batch-id: batch-id, event-id: event-id })
+)
+
+(define-read-only (get-batch-handler (batch-id uint) (handler principal))
+  (map-get? batch-handlers { batch-id: batch-id, handler: handler })
+)
+
+(define-read-only (get-handler-profile (handler principal))
+  (map-get? handler-profiles handler)
+)
+
+(define-read-only (get-quality-record (batch-id uint) (inspector principal))
+  (map-get? batch-quality-records { batch-id: batch-id, inspector: inspector })
+)
+
+(define-read-only (get-consumer-verification (batch-id uint) (consumer principal))
+  (map-get? consumer-verifications { batch-id: batch-id, consumer: consumer })
+)
+
+(define-read-only (get-supply-chain-stats)
+  {
+    total-batches: (var-get total-batches),
+    next-batch-id: (var-get next-batch-id),
+    active-batches: (var-get total-batches)
+  }
+)
+
+(define-read-only (calculate-batch-trust-score (batch-id uint))
+  (let
+    (
+      (batch (map-get? crop-batches batch-id))
+    )
+    (match batch
+      batch-data
+      (let
+        (
+          (farmer-rep (default-to { score: u0, total-reports: u0, verified-reports: u0 }
+                                 (map-get? user-reputation (get farmer batch-data))))
+          (handler-profile (default-to { business-name: "", handler-type: u1, certification-level: u1,
+                                        reputation-score: u0, total-batches-handled: u0,
+                                        successful-transfers: u0, registration-timestamp: u0,
+                                        is-verified: false }
+                                      (map-get? handler-profiles (get current-handler batch-data))))
+          (quality-grade (get quality-grade batch-data))
+        )
+        (/ (+ (get score farmer-rep) 
+              (get reputation-score handler-profile) 
+              (* quality-grade u20)) u3)
+      )
+      u0
+    )
+  )
+)
+
+(define-read-only (get-batch-origin-info (batch-id uint))
+  (let
+    (
+      (batch (map-get? crop-batches batch-id))
+    )
+    (match batch
+      batch-data
+      (ok {
+        farmer: (get farmer batch-data),
+        origin: { lat: (get origin-latitude batch-data), lng: (get origin-longitude batch-data) },
+        planting-date: (get planting-date batch-data),
+        harvest-date: (get harvest-date batch-data),
+        certifications: (get certifications batch-data)
+      })
+      (err ERR_BATCH_NOT_FOUND)
+    )
+  )
+)
+
+(define-read-only (get-batch-current-status (batch-id uint))
+  (let
+    (
+      (batch (map-get? crop-batches batch-id))
+    )
+    (match batch
+      batch-data
+      (ok {
+        current-handler: (get current-handler batch-data),
+        current-quantity: (get current-quantity batch-data),
+        status: (get current-status batch-data),
+        quality-grade: (get quality-grade batch-data),
+        is-active: (get is-active batch-data)
+      })
+      (err ERR_BATCH_NOT_FOUND)
+    )
+  )
+)
+
+(define-read-only (trace-batch-journey (batch-id uint))
+  (ok "Complete batch journey - implement with external indexing for event history")
+)
+
+(define-read-only (get-batches-by-farmer (farmer principal))
+  (ok "Batches by farmer - implement with external indexing")
+)
+
+(define-read-only (get-batches-by-crop-type (crop-type (string-ascii 50)))
+  (ok "Batches by crop type - implement with external indexing")
+)
+
+
